@@ -1081,6 +1081,17 @@ class TUI:
 
     def getch(self):
         """Read one keypress. Returns a string ('UP','DOWN','LEFT','RIGHT','ENTER','BACKSPACE','ESC', or char)."""
+        if os.name == "nt":
+            import msvcrt
+            ch = msvcrt.getwch()
+            if ch in ("\x00", "\xe0"):
+                ch2 = msvcrt.getwch()
+                return {"H":"UP","P":"DOWN","K":"LEFT","M":"RIGHT"}.get(ch2, "ESC")
+            if ch in ("\r", "\n"): return "ENTER"
+            if ch in ("\x08", "\x7f"): return "BACKSPACE"
+            if ch == "\t": return "TAB"
+            if ch == "\x1b": return "ESC"
+            return ch
         import tty, termios
         fd = sys.stdin.fileno()
         old = termios.tcgetattr(fd)
