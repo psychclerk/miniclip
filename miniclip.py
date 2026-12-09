@@ -190,7 +190,7 @@ KEYWORDS = {
 TOKEN_RE = re.compile(r"""
     (?P<WS>[ \t\r]+)
   | (?P<NEWLINE>\n)
-  | (?P<COMMENT>&&[^\n]*|\*[^\n]*|//[^\n]*)
+  | (?P<COMMENT>&&[^\n]*|//[^\n]*)
   | (?P<STRING>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')
   | (?P<NUMBER>\d+\.\d+|\d+)
   | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
@@ -247,6 +247,10 @@ def tokenize(src):
     i = 0
     while i < len(lines):
         cur = lines[i]
+        if cur.lstrip().startswith("*"):
+            joined.append("")
+            i += 1
+            continue
         stripped = re.sub(r"&&.*$", "", cur)
         if stripped.rstrip().endswith(";"):
             buf = stripped.rstrip()[:-1]
@@ -441,7 +445,11 @@ class Parser:
             if up == "DROP":
                 if self.peek(1).kind == "KW" and self.peek(1).value == "TABLE":
                     self.advance(); self.advance()
-                    name = self.expect("IDENT").value
+                    if self.at("OP", "&"):
+                        self.advance()
+                        name = Macro(Literal(self.expect("IDENT").value))
+                    else:
+                        name = self.expect("IDENT").value
                     return DbDropTable(name)
             if up == "CONTINUE":
                 self.advance(); return DbContinue()
@@ -598,10 +606,17 @@ class Parser:
     def parse_agg(self, kind):
         self.advance()
         fields = []
-        while True:
-            fields.append(self.expect("IDENT").value)
-            if self.at("PUNCT", ","): self.advance(); continue
-            break
+        if kind == "COUNT":
+            if self.cur().kind == "IDENT":
+                while True:
+                    fields.append(self.expect("IDENT").value)
+                    if self.at("PUNCT", ","): self.advance(); continue
+                    break
+        else:
+            while True:
+                fields.append(self.expect("IDENT").value)
+                if self.at("PUNCT", ","): self.advance(); continue
+                break
         scope = "ALL"
         if self.at_kw("ALL"): self.advance()
         to = None
@@ -662,7 +677,14 @@ class Parser:
 
     def parse_set(self):
         self.expect("KW", "SET")
-        name = self.expect("IDENT").value.upper()
+        if self.cur().kind == "KW" and self.cur().value == "FILTER":
+            self.advance()
+            if self.at_kw("TO"): self.advance()
+            cond = None
+            if not self.at("NEWLINE") and not self.at("EOF"):
+                cond = self.parse_expr()
+            return DbSetFilter(cond)
+        name = self.advance().value.upper()
         args = []
         while not self.at("NEWLINE") and not self.at("EOF"):
             t = self.cur()
@@ -711,8 +733,8 @@ class Parser:
 
     def parse_go(self):
         self.advance()
-        if self.at_kw("TOP"): self.advance(); return DbGo("TOP", None)
-        if self.at_kw("BOTTOM"): self.advance(); return DbGo("BOTTOM", None)
+        if self.at_kw("TOP") or self.at("IDENT", "TOP"): self.advance(); return DbGo("TOP", None)
+        if self.at_kw("BOTTOM") or self.at("IDENT", "BOTTOM"): self.advance(); return DbGo("BOTTOM", None)
         return DbGo("RECNO", self.parse_expr())
 
     def parse_skip(self):
@@ -1428,7 +1450,7 @@ def _date(v):
 
 def make_functions(interp):
     f = {}
-    f["LEN"] = lambda s: len(_str(s))
+    f["LEN"] = lambda s: len(s.items) if isinstance(s, ClipArray) else len(_str(s))
     f["UPPER"] = lambda s: _str(s).upper()
     f["LOWER"] = lambda s: _str(s).lower()
     f["TRIM"] = lambda s: _str(s).rstrip()
@@ -1794,6 +1816,9 @@ class Interpreter:
         env = Scope(kind="MAIN")
         self.current_env = env
         for stmt in prog.body:
+            if isinstance(stmt, VarDecl) and stmt.kind == "STATIC":
+                self.exec(stmt, env)
+        for stmt in prog.body:
             if isinstance(stmt, FuncDef):
                 self.programs[stmt.name.upper()] = stmt
         # if no Main procedure, run top-level statements
@@ -1993,6 +2018,11 @@ class Interpreter:
         # database
         if isinstance(node, DbUse):
             name = self._display(self.eval(node.name, env)) if node.name else ""
+            if not name:
+                if self.db.current:
+                    self.db.areas.pop(self.db.current, None)
+                    self.db.current = None
+                return NIL
             alias = self._display(self.eval(node.alias, env)) if node.alias else None
             wa = self.db.open(name, alias, node.new)
             wa.deleted_filter = self.settings["DELETED"]
@@ -2095,7 +2125,10 @@ class Interpreter:
         # ---- PATCH-v1: extended statement handlers ----
         if isinstance(node, DbDropTable):
             # PATCH-v4: tolerate missing tables
-            self.db.drop_table(node.name, ignore_missing=True)
+            name = node.name
+            if not isinstance(name, str):
+                name = _str(self.eval(name, env))
+            self.db.drop_table(name, ignore_missing=True)
             return NIL
         if isinstance(node, DbListStructure):
             wa = self.db.get_current()
@@ -2265,7 +2298,16 @@ class Interpreter:
         if isinstance(node, Literal): return node.value
         if isinstance(node, NilLit): return NIL
         if isinstance(node, BoolLit): return node.value
-        if isinstance(node, VarRef): return self.get_var(node.name)
+        if isinstance(node, VarRef):
+            try:
+                return self.get_var(node.name)
+            except RuntimeErr:
+                if self.db.current:
+                    try:
+                        return self.db.areas[self.db.current].field(node.name)
+                    except RuntimeErr:
+                        pass
+                raise
         if isinstance(node, FieldRef):
             if node.alias:
                 if node.alias.upper() not in self.db.areas:
@@ -2309,7 +2351,7 @@ class Interpreter:
             if op == ">": return _str(l) > _str(r) if isinstance(l,str) or isinstance(r,str) else _num(l) > _num(r)
             if op == "<=": return not (self._compare_greater(l, r))
             if op == ">=": return not (self._compare_less(l, r))
-            if op == "$": return _str(r) in _str(l)
+            if op == "$": return _str(l) in _str(r)
         if isinstance(node, Call):
             return self.call_function(node.name, [self.eval(a, env) for a in node.args])
         if isinstance(node, Index):
@@ -2471,7 +2513,12 @@ class Interpreter:
         env = Scope(parent=block.env, kind="BLOCK")
         for p, v in zip(block.params, args):
             env.vars[p.upper()] = v
-        return self.eval(block.body, env)
+        prev = self.current_env
+        self.current_env = env
+        try:
+            return self.eval(block.body, env)
+        finally:
+            self.current_env = prev
 
 # ============================================================
 # CLI

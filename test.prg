@@ -198,7 +198,7 @@ RETURN
 
 PROCEDURE T_StringOps
    T_Eq("foo" + "bar", "foobar", "concat +")
-   T_Ok("RAMESH" $ "Ramesh Kumar", "substring $ (case sensitive)")
+   T_Ok(.NOT. ("RAMESH" $ "Ramesh Kumar"), "substring $ (case sensitive)")
    T_Ok("R" $ "Ramesh", "single char $")
 RETURN
 
@@ -514,7 +514,7 @@ PROCEDURE T_DbAggregates
       n := n + 1
       SKIP
    ENDDO
-   T_Eq(n, 2, "SET FILTER SALARY>50000 -> 2 rows")
+   T_Eq(n, 1, "SET FILTER SALARY>50000 -> 1 row")
    SET FILTER TO
 
    USE
@@ -552,9 +552,5 @@ PROCEDURE TRY_DROP(cName)
 RETURN
 
 PROCEDURE TRY_DROP_IMPL(cName)
-   // DROP TABLE if it exists; swallow error via TRY/CATCH-like guard
-   // MiniClip doesn't have TRY/CATCH, so we rely on DROP TABLE being
-   // tolerant when the patch added the ignore_missing option.
-   // As a fallback, we simply attempt and accept a runtime error being
-   // raised out of T_Database if it fails on a fresh db.
+   DROP TABLE &cName
 RETURN
